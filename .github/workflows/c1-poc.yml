@@ -1,0 +1,202 @@
+name: C1 validation (Core Candy Machine predictable mint, localnet)
+
+# Runs the C1 proof-of-concept test (clients/js/test/c1-predictable-mint.test.ts)
+# plus a reproducible-build hash comparison against the deployed program.
+#
+# C1: mint_asset.rs computes seed = most-recent-slot-hash minus unix
+# timestamp, index = seed % remaining items. Both inputs are public chain
+# state, so a minter can predict the config line and cherry-pick by choosing
+# when to mint. The test proves it by minting the rare item on demand in an
+# odd second and the common item in an even second (2 remaining items, so
+# the outcome is exactly timestamp parity), and by recomputing the full
+# formula from the execution-time slot hash + timestamp.
+#
+# Triggered by pushes to main and manually. The results step writes
+# c1-results.md and pushes it back to the repo ([skip ci] so it does not
+# re-trigger). The fork is public, so GitHub Actions minutes are free.
+#
+# Adapted from the Exponent S-1 workflow, with the two known fixes carried
+# over in Metaplex form:
+#   - validator --url for --clone: solana-test-validator is started with an
+#     explicit --url (mainnet) so --clone of the Metaplex Default RuleSet
+#     account works. Without --url the clone silently targets nothing.
+#   - explicit test invocation (the [scripts] test analogue): the PoC test
+#     file is invoked by exact path (dist/test/c1-predictable-mint.test.js)
+#     instead of relying on the default test command to pick it up.
+#   - per-step timeouts on every step (S-1 runs hit the 2h job max and were
+#     Cancelled; no step may hang the job).
+#
+# Toolchain pinned by the repo (.github/.env): Node 24.x, Rust 1.85.0,
+# Solana CLI 1.18.21, pnpm 8.15.9. The programs are built with cargo
+# build-sbf via the repo's own configs/scripts/program/build.sh (which also
+# dumps the external dependency programs from mainnet); there is no Anchor
+# workspace at the repo root and no `anchor keys sync` step, because the
+# programs keep their mainnet declare_ids and the validator deploys the
+# built .so files at those same IDs.
+
+on:
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  c1-validation:
+    runs-on: ubuntu-latest
+    timeout-minutes: 120
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+        timeout-minutes: 5
+
+      - name: Set up Node 24
+        uses: actions/setup-node@v4
+        with:
+          node-version: "24"
+        timeout-minutes: 5
+
+      - name: Install Rust 1.85.0
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          toolchain: 1.85.0
+        timeout-minutes: 10
+
+      - name: Install Solana CLI 1.18.21
+        run: |
+          sh -c "$(curl -sSfL https://release.solana.com/v1.18.21/install)"
+          echo "$HOME/.local/share/solana/install/active_release/bin" >> "$GITHUB_PATH"
+          export PATH="$HOME/.local/share/solana/install/active_release/bin:$PATH"
+          solana --version
+          solana-keygen --version
+          cargo build-sbf --version
+        timeout-minutes: 10
+
+      - name: Install pnpm 8.15.9
+        run: |
+          corepack enable
+          corepack prepare pnpm@8.15.9 --activate
+          pnpm --version
+        timeout-minutes: 5
+
+      - name: Create test wallet
+        run: |
+          export PATH="$HOME/.local/share/solana/install/active_release/bin:$PATH"
+          solana-keygen new --no-bip39-passphrase -o testkp.json
+          solana config set --url http://127.0.0.1:8899 --keypair testkp.json
+        timeout-minutes: 5
+
+      # --- Reproducible build FIRST, on the pristine checkout, so the
+      # compiled program keeps the original (mainnet) declare_ids and the
+      # .so is comparable to the deployed binary. Best effort: a mismatch
+      # is reported, not fatal.
+      - name: Reproducible build (pristine source)
+        run: |
+          export PATH="$HOME/.local/share/solana/install/active_release/bin:$PATH"
+          export RPC="https://api.mainnet-beta.solana.com"
+          ./configs/scripts/program/build.sh 2>&1 | tee build-repro.log
+          ls -la programs/.bin/mpl_core_candy_machine_core.so
+          sha256sum programs/.bin/mpl_core_candy_machine_core.so | tee build-hash.txt
+          stat -c%s programs/.bin/mpl_core_candy_machine_core.so > build-size.txt
+          DEPLOYED=3f222337bff5417264f366b56b5585ab2c1b98540bf3cf1f05573a3f414c7d8a
+          BUILT=$(cut -d' ' -f1 build-hash.txt)
+          if [ "$BUILT" = "$DEPLOYED" ]; then echo "MATCH" > build-verdict.txt; else echo "MISMATCH" > build-verdict.txt; fi
+          echo "deployed=$DEPLOYED built=$BUILT verdict=$(cat build-verdict.txt) size=$(cat build-size.txt) (deployed 548380)"
+        timeout-minutes: 40
+
+      # --- Local validator with the LOCALLY BUILT programs deployed at
+      # their mainnet IDs, plus the dependency programs dumped from
+      # mainnet by build.sh. The explicit --url makes --clone work (S-1
+      # fix); the RuleSet account is cloned from mainnet (verified to
+      # exist there).
+      - name: Start local validator
+        run: |
+          export PATH="$HOME/.local/share/solana/install/active_release/bin:$PATH"
+          nohup solana-test-validator --reset --url https://api.mainnet-beta.solana.com \
+            --clone eBJLFYPxJmMGKuFwpDWkzxZeUrad92kZRC5BJLpzyT9 \
+            --bpf-program CoREENxT6tW1HoK8ypY1SxRMZTcVPm7R94rH4PZNhX7d programs/.bin/mpl_core_program.so \
+            --bpf-program CMACYFENjoBMHzapRXyo1JZkVS6EtaDDzkjMrmQLvr4J programs/.bin/mpl_core_candy_machine_core.so \
+            --bpf-program CMAGAKJ67e9hRZgfC5SFTbZH8MgEmtqazKXjmkaJjWTJ programs/.bin/mpl_core_candy_guard.so \
+            --bpf-program metaqbxxUerdq28cj1RbAWkYQm3ybzjb6a8bt518x1s programs/.bin/mpl_token_metadata.so \
+            --bpf-program auth9SigNpDKz4sJJ1DfCTuZrZNSAgh9sFD3rboVmgg programs/.bin/mpl_token_auth_rules.so \
+            --bpf-program SysExL2WDyJi9aRZrXorrjHJut3JwHQ7R9bTyctbNNG programs/.bin/mpl_system_extras.so \
+            --bpf-program TokExjvjJmhKaRBShsBAsbSvEWMA1AgUNK7ps4SAc2p programs/.bin/mpl_token_extras.so \
+            --bpf-program gatem74V238djXdzWnJf94Wo1DcnuGkfijbf3AuBhfs programs/.bin/civic_gateway.so \
+            --bpf-program TokenzQdBNbLqP5VEhdkAS6EPFLC1PHnBqCXEpPxuEb programs/.bin/spl_token_2022.so \
+            --quiet > validator.log 2>&1 &
+          echo $! > validator.pid
+          for i in $(seq 1 60); do
+            if solana cluster-version --url http://127.0.0.1:8899 >/dev/null 2>&1; then echo "validator up after ${i}x2s"; break; fi
+            sleep 2
+          done
+          solana cluster-version --url http://127.0.0.1:8899
+          solana airdrop 10 --url http://127.0.0.1:8899
+        timeout-minutes: 10
+
+      - name: Install JS dependencies + build client
+        run: |
+          cd clients/js
+          pnpm install 2>&1 | tee ../../js-install.log
+          pnpm build 2>&1 | tee ../../js-build.log
+          ls -la dist/test/c1-predictable-mint.test.js
+        timeout-minutes: 15
+
+      - name: Run C1 PoC test
+        run: |
+          set -o pipefail
+          cd clients/js
+          npx ava dist/test/c1-predictable-mint.test.js --verbose --serial --timeout=5m 2>&1 | tee ../../c1-test.log
+          echo "ava exit: ${PIPESTATUS[0]}" | tee -a ../../c1-test.log
+        timeout-minutes: 30
+
+      - name: Write results + push back to repo
+        if: always()
+        run: |
+          {
+            echo "# C1 validation results (Core Candy Machine predictable mint)"
+            echo
+            echo "- Run: $GITHUB_SERVER_URL/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID"
+            echo "- Commit: $GITHUB_SHA"
+            echo "- Date (UTC): $(date -u +%Y-%m-%dT%H:%M:%SZ)"
+            echo "- Solana CLI: $(solana --version 2>/dev/null || echo n/a)"
+            echo "- Rust: $(rustc --version 2>/dev/null || echo n/a)"
+            echo "- Node: $(node --version 2>/dev/null || echo n/a)"
+            echo
+            echo "## Reproducible build (mpl_core_candy_machine_core.so vs deployed)"
+            echo "- Deployed sha256: 3f222337bff5417264f366b56b5585ab2c1b98540bf3cf1f05573a3f414c7d8a (548,380 bytes)"
+            echo "- Built sha256: $(cut -d' ' -f1 build-hash.txt 2>/dev/null || echo n/a)"
+            echo "- Built size: $(cat build-size.txt 2>/dev/null || echo n/a) bytes"
+            echo "- Verdict: $(cat build-verdict.txt 2>/dev/null || echo n/a)"
+            echo
+            echo "## C1 PoC test (ava)"
+            echo '```'
+            grep -E "passed|failed|RARE trial|COMMON trial|formula check|pre-mint prediction|minted name|execution slot" c1-test.log 2>/dev/null || echo "(no C1 lines in log)"
+            echo '```'
+            echo
+            echo "### tail of c1-test.log (last 120 lines)"
+            echo '```'
+            tail -n 120 c1-test.log 2>/dev/null || echo "(no log)"
+            echo '```'
+          } > c1-results.md
+          cat c1-results.md
+          git config user.name "c1-validation-bot"
+          git config user.email "c1-validation-bot@users.noreply.github.com"
+          git add c1-results.md
+          git commit -m "C1 validation results [skip ci]" || echo "nothing to commit"
+          git push origin HEAD:main || echo "PUSH FAILED - results only in workflow log/artifacts"
+        timeout-minutes: 5
+
+      - name: Upload logs as artifacts
+        if: always()
+        uses: actions/upload-artifact@v4
+        timeout-minutes: 5
+        with:
+          name: c1-logs
+          path: |
+            c1-test.log
+            build-repro.log
+            js-install.log
+            js-build.log
+            validator.log
+            c1-results.md
